@@ -1,6 +1,6 @@
 # Noisemaker for Veilamp
 
-![Veilamp with the Noisemaker visualizer and control tray open](assets/veilamp-noisemaker.jpg)
+![Veilamp Visualizer with Noisemaker and the control tray open](assets/veilamp-noisemaker.jpg)
 
 [MIT License](LICENSE) · [Noise Factor](https://noisefactor.io)
 
@@ -12,7 +12,7 @@ It uses programs from [Noisemaker Curated](https://github.com/noisefactorllc/noi
 
 ### Requirements
 
-- Install Veilamp.
+- Install Veilamp 0.5.0 or later.
 - Install Node.js 22 or later, with npm.
 - Use Git if you want to clone this repository.
 - Connect to the internet to install dependencies and build the plugin.
@@ -99,8 +99,9 @@ A failed build can leave output from an earlier build in `dist/plugin`.
 5. Review the requested permissions.
 6. Grant the permissions listed below.
 7. Enable the Noisemaker plugin.
-8. Open the Noisemaker tab.
-9. Play audio in Veilamp.
+8. Open the Visualizer tab.
+9. Select Noisemaker in the mode bar.
+10. Play audio in Veilamp.
 
 Select `dist/plugin` itself, which contains `plugin.json` and the built `index.js`.
 The repository's `plugin/` folder contains source files. It does not contain the bundled engine, shaders, or programs.
@@ -109,20 +110,12 @@ That computer does not need Node.js or npm to use the built plugin.
 
 | Permission | Use |
 | --- | --- |
-| `visualizer` | Supplies spectrum and waveform samples for audio response. |
-| `player` | Supplies playback state for pause and track changes. |
-| `panel` | Provides the Noisemaker tab. |
+| `visualizer` | Supplies audio samples, beat readings, now-playing metadata, and visualizer options. |
+| `settings` | Saves your tempo mode, BPM, divider, and caption options across reloads. |
 
-The plugin does not call player controls or request library access.
-If you deny `player`, audio response remains available. Track changes and pause detection require that permission.
-
-### Optional theme
-
-The Noisemaker theme lets Veilamp navigation wrap to fit the window.
-
-1. Select Settings > Appearance > Import theme.
-2. Select `skin.json` from the repository folder.
-3. Select the Noisemaker theme.
+The plugin does not request player control, library access, or network access.
+If you deny `settings`, all controls still work during the current view.
+Veilamp resets options when you change modes or toggle fullscreen unless you grant `settings`.
 
 ### Update the plugin
 
@@ -151,31 +144,41 @@ Veilamp does not receive those updates until you import the new build.
 | A hash check fails. | Stop the installation. Run the build again to download the sources again. Do not change the expected hash. |
 | The entry exceeds 4 MiB. | Stop the installation. Veilamp cannot import that build within its entry limit. |
 | `dist/plugin` does not exist. | Run `npm ci`, then `npm run build`. Check that the build succeeds. |
-| The panel says to build the plugin before import. | Import the generated `dist/plugin` folder. The source `plugin/` folder cannot run alone. |
+| The visualizer shows a build error. | Import the generated `dist/plugin` folder. The source `plugin/` folder cannot run alone. |
+| Noisemaker does not appear in Visualizer. | Enable the Noisemaker plugin. Grant the `visualizer` permission in Settings > Plugins. |
 | The visuals do not respond to audio. | Play audio in Veilamp. Check that the plugin has the `visualizer` permission. |
-| Pause or track changes have no effect. | Check that the plugin has the `player` permission. |
+| The Controls button does not appear. | Update Veilamp to version 0.5.0 or later. |
+| Options reset after fullscreen or mode changes. | Grant the `settings` permission in Settings > Plugins. |
 
 ## Controls
 
-Open the control tray with the button at the lower right.
+Select Controls in the Visualizer mode bar to open the control tray.
+Noisemaker works in windowed and fullscreen Visualizer views, and in plugin slots of custom skins.
 
 | Button | Action |
 | --- | --- |
 | Dice | Select another program and randomize its audio inputs. |
-| TAP | Tap repeatedly to set the tempo. |
-| Divider | Tap to cycle through /1, /2, /4, /8, and /16. |
+| TAP | Tap repeatedly to set manual tempo. |
+| AUTO | Follow tempo from Veilamp beat readings. |
+| Divider | Select to cycle through /1, /2, /4, /8, and /16. |
 | Info | Show or hide the composition name, author, and code. Off by default. |
+| Close | Close the control tray and return input to Veilamp. |
 
-The tempo starts at 140 BPM. The divider starts at /4.
-The tray shows the current BPM and divider.
+Auto tempo is on by default and starts at 140 BPM.
+When Veilamp detects a steady beat, the plugin updates the loop tempo after the track settles.
+Select TAP to switch to manual tempo. Select AUTO to follow beat readings again.
+The divider starts at /4.
+The tray shows the current BPM, divider, and Auto indicator.
 The loop duration is four beats multiplied by the divider.
 For example, /4 gives a loop of 16 beats.
-The keyboard shortcuts are R for randomize, T for tempo, and Escape to close the tray.
-The shortcuts apply when the plugin has focus.
 
+The keyboard shortcuts are R for randomize, T for tempo, and Escape to close the tray.
+The shortcuts apply while the control tray is open.
+Click outside the tray to close it.
 Composition information is hidden by default. Enable Info in the tray to show it.
 When enabled, the title, author, and program code fade after a short delay.
-A track change selects another program when Veilamp grants playback access.
+A track change selects another program while audio plays.
+The controls follow the active Veilamp theme colors.
 The canvas uses half its normal pixel density when its width or height exceeds 1024 pixels.
 
 ## Programs and audio
@@ -189,8 +192,8 @@ The audio bounds stay within 0–1. Noisemaker scales them to each parameter's r
 The randomizer forces `aspectLens: false` on every effect with the “1:1 aspect” control.
 This applies to explicit values and omitted defaults, so lens effects use the canvas aspect ratio.
 
-Veilamp sends 32 spectrum bands and a mono waveform.
-The plugin maps these samples to low, mid, high, volume, spectrum, and waveform values in Noisemaker.
+Veilamp sends 32 spectrum bands, a mono waveform, and beat readings.
+The plugin maps spectrum and waveform samples to low, mid, high, volume, spectrum, and waveform values in Noisemaker.
 The shader parameters read these values through `audio()`.
 Pause clears the audio values. The program's timed animation can continue.
 
@@ -215,9 +218,12 @@ The generated plugin includes the Noisemaker and collection license notices.
 
 ## Network and privacy
 
-The installed plugin makes no network requests. Its entry script blocks network access within the plugin document.
-It uses Veilamp audio samples locally for Noisemaker `audio()` inputs.
-It uses playback identifiers and radio or CD metadata locally to detect track changes.
+The installed plugin makes no network requests.
+It declares no network hosts in `plugin.json`, so Veilamp blocks all network access in the sandbox.
+The entry script also enforces an offline Content Security Policy if the host does not supply one.
+It uses Veilamp audio samples and beat readings locally for Noisemaker `audio()` inputs and loop tempo.
+It uses Veilamp now-playing metadata locally to detect track changes and pause state.
+When you grant `settings`, Veilamp stores your tempo and caption options locally in app storage.
 
 Only the build downloads content, from the Noisemaker shader CDN and GitHub.
 Build requests do not include Veilamp audio samples, track titles, artist names, library files, or account identifiers.
@@ -237,9 +243,9 @@ npm run check
 npm test
 ```
 
-The tests check program selection, audio bounds, event permissions, pause, tempo, divider, captions, and canvas dimensions.
+The tests check manifest rules, program selection, audio bounds, now-playing events, pause, beat tempo, divider, controls, settings, theme colors, captions, and canvas dimensions.
 Unit tests use a test renderer.
-To check the built entry with real WebGL, install Playwright's Chromium browser:
+To check the built entry with real WebGL under Veilamp's Content Security Policy, install Playwright's Chromium browser:
 
 ```sh
 npx playwright install chromium
@@ -254,7 +260,7 @@ npm run test:render
 
 Run `npm run build` before the render check.
 The render check uses a headless browser and blocks runtime network requests.
-It checks shader pixels, audio-driven uniforms, captions, and repeated randomization.
+It checks shader pixels, audio-driven uniforms, controls, settings, and repeated randomization.
 
 ## License and attribution
 

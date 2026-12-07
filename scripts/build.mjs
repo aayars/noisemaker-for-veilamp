@@ -9,16 +9,54 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const CDN = 'https://shaders.noisedeck.app'
 const COLLECTION = 'https://raw.githubusercontent.com/noisefactorllc/noisemaker-curated'
 
+export const PLUGIN_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline' data:",
+  "img-src data: blob:",
+  "font-src data:",
+  "media-src data: blob:",
+  "connect-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'"
+].join('; ')
+
 export function validateCollection(data) {
-  if (data.version !== 1 || data.license !== 'MIT' || !Array.isArray(data.programs) || data.count !== data.programs.length || !data.count) throw new Error('Invalid curated manifest.')
+  if (!data || typeof data !== 'object' || data.version !== 1 || data.license !== 'MIT' || !Array.isArray(data.programs) || data.count !== data.programs.length || !data.count) {
+    throw new Error('Invalid curated manifest.')
+  }
   const ids = new Set(), codes = new Set()
   for (const p of data.programs) {
-    if (ids.has(p.id) || codes.has(p.code) || !/^[\w-]{4,12}$/.test(p.code)) throw new Error('Invalid or duplicate program identity.')
+    if (!p || typeof p !== 'object' || ids.has(p.id) || codes.has(p.code) || !/^[\w-]{4,12}$/.test(p.code)) {
+      throw new Error('Invalid or duplicate program identity.')
+    }
     ids.add(p.id); codes.add(p.code)
-    if (p.license !== 'MIT' || !p.author || !p.title || p.dslFile !== `programs/${p.code}/program.dsl` || !/^[a-f0-9]{64}$/.test(p.dslSha256)) throw new Error('Invalid program metadata.')
-    if (p.effectsFile && (p.effectsFile !== `programs/${p.code}/effects.json` || !/^[a-f0-9]{64}$/.test(p.effectsSha256))) throw new Error('Invalid custom shader path or hash.')
+    if (p.license !== 'MIT' || typeof p.author !== 'string' || !p.author.trim() || typeof p.title !== 'string' || !p.title.trim() || p.dslFile !== `programs/${p.code}/program.dsl` || !/^[a-f0-9]{64}$/.test(p.dslSha256)) {
+      throw new Error('Invalid program metadata.')
+    }
+    if (p.effectsFile && (p.effectsFile !== `programs/${p.code}/effects.json` || !/^[a-f0-9]{64}$/.test(p.effectsSha256))) {
+      throw new Error('Invalid custom shader path or hash.')
+    }
   }
   return data
+}
+
+export function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object') throw new Error('Invalid plugin manifest.')
+  if (typeof manifest.name !== 'string' || !manifest.name.trim()) throw new Error('Invalid plugin manifest name.')
+  if (typeof manifest.version !== 'string' || !manifest.version.trim()) throw new Error('Invalid plugin manifest version.')
+  if (manifest.entry !== 'index.js') throw new Error('Plugin entry must be index.js.')
+  if (manifest.panel) throw new Error('Visualizer plugin must not declare a panel.')
+  if (!manifest.visualizer || typeof manifest.visualizer.name !== 'string' || !manifest.visualizer.name.trim()) {
+    throw new Error('Plugin manifest must declare a visualizer name.')
+  }
+  if (!Array.isArray(manifest.permissions) || !manifest.permissions.includes('visualizer')) {
+    throw new Error('Plugin manifest must request the visualizer permission.')
+  }
+  if (manifest.permissions.includes('network') || (Array.isArray(manifest.network) && manifest.network.length > 0)) {
+    throw new Error('Offline plugin must not declare network access.')
+  }
+  return manifest
 }
 
 async function acquire(url) {
@@ -40,6 +78,9 @@ async function parallel(items, fn) {
 }
 
 export async function buildPlugin() {
+  const manifestBytes = await readFile(path.join(root, 'plugin/plugin.json'))
+  validateManifest(JSON.parse(manifestBytes.toString('utf8')))
+
   const work = path.join(root, '.build')
   await mkdir(work, { recursive: true })
   const meta = await json(`${CDN}/1/deployment-meta.json`)
@@ -63,7 +104,9 @@ export async function buildPlugin() {
     if (hash(dslBytes) !== p.dslSha256) throw new Error(`Curated DSL hash mismatch: ${p.code}`)
     const effectsBytes = p.effectsFile ? await acquire(`${collectionBase}/${p.effectsFile}`) : null
     if (effectsBytes && hash(effectsBytes) !== p.effectsSha256) throw new Error(`Custom shader hash mismatch: ${p.code}`)
-    const record = { code: p.code, title: p.title, author: p.author, dsl: dslBytes.toString('utf8'), effects: effectsBytes ? JSON.parse(effectsBytes.toString('utf8')) : [] }
+    const effects = effectsBytes ? JSON.parse(effectsBytes.toString('utf8')) : []
+    if (!Array.isArray(effects)) throw new Error(`Custom shader list is invalid: ${p.code}`)
+    const record = { code: p.code, title: p.title, author: p.author, dsl: dslBytes.toString('utf8'), effects }
     if (/\b(?:media|camera|video|midi)\s*\(/i.test(record.dsl)) throw new Error(`Program requires external input: ${p.code}`)
     return record
   })
@@ -111,7 +154,7 @@ window.NoisemakerEmbedded={core,programs,initializeRenderer,prepareProgram};
   await writeFile(path.join(work, 'embedded.mjs'), embedded)
   const result = await build({ entryPoints: [path.join(work, 'embedded.mjs')], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', minify: true, write: false })
   const source = await readFile(path.join(root, 'plugin/index.js'), 'utf8')
-  const policy = `(function(){const meta=document.createElement('meta');meta.httpEquiv='Content-Security-Policy';meta.content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src blob:; media-src blob:; worker-src blob:";document.head.appendChild(meta)})();\n`
+  const policy = `(function(){if(document.querySelector('meta[http-equiv="Content-Security-Policy"]'))return;const meta=document.createElement('meta');meta.httpEquiv='Content-Security-Policy';meta.content=${JSON.stringify(PLUGIN_CSP)};document.head.appendChild(meta)})();\n`
   const script = Buffer.from(policy + result.outputFiles[0].text + '\n' + source)
   if (script.length > 4 * 1024 * 1024) throw new Error(`Entry script exceeds Veilamp's 4 MiB limit (${script.length} bytes).`)
   const licenses = await Promise.all([
@@ -121,7 +164,7 @@ window.NoisemakerEmbedded={core,programs,initializeRenderer,prepareProgram};
   const stage = path.join(work, 'plugin-output')
   await rm(stage, { recursive: true, force: true }); await mkdir(stage)
   await writeFile(path.join(stage, 'index.js'), script)
-  await writeFile(path.join(stage, 'plugin.json'), await readFile(path.join(root, 'plugin/plugin.json')))
+  await writeFile(path.join(stage, 'plugin.json'), manifestBytes)
   await writeFile(path.join(stage, 'LICENSE'), await readFile(path.join(root, 'LICENSE')))
   await writeFile(path.join(stage, 'NOISEMAKER-LICENSE'), licenses[0])
   await writeFile(path.join(stage, 'CURATED-LICENSE'), licenses[1])

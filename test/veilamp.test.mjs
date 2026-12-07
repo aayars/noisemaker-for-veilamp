@@ -7,23 +7,91 @@ import { Script, SyntheticModule, createContext } from 'node:vm'
 
 const entry = new URL('../plugin/index.js', import.meta.url)
 
-async function boot({ imageComposition = false, random = 0, width = 640, height = 360, dpr = 1, playerGranted = true, catalogTotal = 3, frontEmpty = false, lensAspects = null, programDsl = {}, compileHook = null } = {}) {
+async function boot({
+  imageComposition = false,
+  random = 0,
+  width = 640,
+  height = 360,
+  dpr = 1,
+  visualizerGranted = true,
+  settingsGranted = true,
+  initialSettings = {},
+  initialNowPlaying = null,
+  initialTheme = { name: 'Neon Glass', variant: '', vars: {} },
+  lensAspects = null,
+  programDsl = {},
+  programs = null,
+  compileHook = null,
+  fftLength = 64
+} = {}) {
   const source = await readFile(entry, 'utf8').catch(() => '')
   const manifest = JSON.parse(await readFile(new URL('../plugin/plugin.json', import.meta.url), 'utf8'))
   const listeners = new Map()
   const elements = new Map()
-  for (const id of ['canvas', 'title', 'credit', 'program-code', 'caption', 'status', 'randomize', 'tap-tempo', 'tray-toggle', 'tray', 'divider', 'tempo-value', 'caption-toggle']) {
+  let focusedId = null
+
+  function makeElement(id) {
     const classes = new Set()
-    elements.set(id, {
-      textContent: '', disabled: false, hidden: false, value: '',
-      style: {},
+    const props = new Map()
+    return {
+      id,
+      textContent: '',
+      disabled: false,
+      hidden: false,
+      value: '',
+      style: {
+        setProperty(name, value) { props.set(name, value) },
+        getPropertyValue(name) { return props.get(name) || '' },
+        removeProperty(name) { props.delete(name) }
+      },
       setAttribute(name, value) { this[name] = value },
-      classList: { add(value) { classes.add(value) }, remove(value) { classes.delete(value) }, contains(value) { return classes.has(value) } },
-      addEventListener(name, fn) { listeners.set(`${id}:${name}`, fn) },
+      getAttribute(name) { return this[name] ?? null },
+      classList: {
+        add(value) { classes.add(value) },
+        remove(value) { classes.delete(value) },
+        contains(value) { return classes.has(value) }
+      },
+      addEventListener(name, fn) {
+        const key = `${id}:${name}`
+        if (!listeners.has(key)) listeners.set(key, [])
+        listeners.get(key).push(fn)
+      },
+      focus() { focusedId = id },
+      contains(target) {
+        if (target === this) return true
+        if (id === 'tray' && target && ['randomize', 'tap-tempo', 'auto-tempo', 'divider', 'caption-toggle', 'tray-close', 'tempo-value', 'settings-note'].includes(target.id)) return true
+        return false
+      },
+      querySelector(selector) {
+        if (id === 'tray' && selector.includes('button')) {
+          for (const candidate of ['randomize', 'tap-tempo', 'auto-tempo', 'divider', 'caption-toggle', 'tray-close']) {
+            const el = elements.get(candidate)
+            if (el && !el.disabled) return el
+          }
+        }
+        return null
+      },
       getBoundingClientRect() { return { width, height } }
-    })
+    }
   }
-  const root = { innerHTML: '', querySelector(selector) { return elements.get(selector.slice(1)) } }
+
+  for (const id of [
+    'stage', 'canvas', 'title', 'credit', 'program-code', 'caption', 'status',
+    'randomize', 'tap-tempo', 'auto-tempo', 'tray', 'tray-close', 'divider',
+    'tempo-value', 'caption-toggle', 'settings-note'
+  ]) {
+    elements.set(id, makeElement(id))
+  }
+
+  const root = {
+    innerHTML: '',
+    querySelector(selector) {
+      if (selector.startsWith('#')) return elements.get(selector.slice(1))
+      if (selector === '.nm-stage') return elements.get('stage')
+      return null
+    }
+  }
+
   const events = new Map()
   const timeline = []
   const lensEffects = ['filter/lens', 'filter/spiral', 'filter/lens']
@@ -53,11 +121,26 @@ async function boot({ imageComposition = false, random = 0, width = 640, height 
     formatValue(v) { return String(v) },
     stdEnums: {},
     CanvasRenderer: class {
-      constructor() { engine.renderer = this; this.manifest = { 'synth/noise': {} }; this.compiled = []; this.frames = []; this.attempted = [] }
+      constructor() {
+        engine.renderer = this
+        this.manifest = { 'synth/noise': {} }
+        this.compiled = []
+        this.frames = []
+        this.attempted = []
+        this.loopDurationCalls = 0
+      }
       async loadManifest() {}
       async loadEffects() {}
-      setLoopDuration(seconds) { this.loopDuration = seconds }
-      setAudioState() { return this.audioState = { spectrum: new Float32Array(128), waveform: new Float32Array(128), setRaw(v) { this.raw = v } } }
+      setLoopDuration(seconds) { this.loopDuration = seconds; this.loopDurationCalls++ }
+      setAudioState() {
+        return this.audioState = {
+          spectrum: new Float32Array(128),
+          fft: new Float32Array(fftLength),
+          waveform: new Float32Array(128),
+          setRaw(v) { this.raw = v },
+          setRawUnavailable() { this.raw = null }
+        }
+      }
       async compile(dsl) {
         this.attempted.push(dsl)
         this.activeDsl = dsl
@@ -71,11 +154,12 @@ async function boot({ imageComposition = false, random = 0, width = 640, height 
       stop() { this.started = false }
     }
   }
-  const cards = [
-    { code: 'generative', title: 'Noise', username: 'aayars', hasEffects: false },
-    { code: 'second', title: 'Another', username: 'jess', hasEffects: false },
-    { code: 'image', title: 'Image', username: 'Artist', hasEffects: false }
+  const defaultCards = [
+    { code: 'generative', title: 'Noise', author: 'Alex Ayars' },
+    { code: 'second', title: 'Another', author: 'Jess Hewitt' },
+    { code: 'image', title: 'Image', author: 'Artist' }
   ]
+  const cards = programs ?? defaultCards
   const fetchCalls = []
   let clockNow = 0
   const delayed = new Map()
@@ -83,34 +167,100 @@ async function boot({ imageComposition = false, random = 0, width = 640, height 
   const fetch = async url => { fetchCalls.push(url); throw new Error(`Runtime network request: ${url}`) }
   const embedded = {
     core: engine,
-    programs: cards.map(item => ({ ...item, dsl: item.code === 'image' ? 'search synth, render\nmedia().write(o0)\nrender(o0)' : programDsl[item.code] ?? program, images: item.code === 'image' && imageComposition ? [{}] : [], effects: [] })),
+    programs: cards.map(item => ({
+      ...item,
+      dsl: item.code === 'image' ? 'search synth, render\nmedia().write(o0)\nrender(o0)' : programDsl[item.code] ?? program,
+      images: item.code === 'image' && imageComposition ? [{}] : [],
+      effects: []
+    })),
     async initializeRenderer() {},
     async prepareProgram() {}
   }
 
   const caps = {
-    visualizer: manifest.permissions.includes('visualizer'),
-    player: playerGranted && manifest.permissions.includes('player')
+    visualizer: visualizerGranted && manifest.permissions.includes('visualizer'),
+    settings: settingsGranted && manifest.permissions.includes('settings'),
+    player: manifest.permissions.includes('player'),
+    panel: Boolean(manifest.panel)
   }
-  const standardApiReads = []
-  const veilamp = new Proxy({ caps, ready(fn) { fn() }, on(name, fn) {
-    const permission = { viz: 'visualizer', playback: 'player', theme: null }
-    assert.ok(Object.hasOwn(permission, name), `Veilamp does not support the ${name} event.`)
-    if (!permission[name] || caps[permission[name]]) events.set(name, fn)
-  }, log(...args) { console.error('VEILAMP LOG', ...args) } }, {
-    get(target, name) {
-      if (name === 'visualizer') standardApiReads.push(name)
-      return Reflect.get(target, name)
-    }
-  })
+  let savedSettings = { ...initialSettings }
+  const savedSettingsHistory = []
+  let closeOptionsCalls = 0
+  let currentTheme = initialTheme
+  const logs = []
+  const subscribed = []
+
+  const veilamp = {
+    version: 1,
+    caps,
+    ready(fn) { fn() },
+    on(name, fn) {
+      const allowed = {
+        viz: caps.visualizer,
+        nowplaying: caps.visualizer || caps.player,
+        options: caps.visualizer,
+        theme: true,
+        playback: caps.player
+      }
+      assert.ok(Object.hasOwn(allowed, name), `Veilamp does not support the ${name} event.`)
+      subscribed.push(name)
+      if (allowed[name]) events.set(name, fn)
+      return () => { if (events.get(name) === fn) events.delete(name) }
+    },
+    player: {
+      async nowPlaying() {
+        if (!(caps.visualizer || caps.player)) throw new Error('permission "player" or "visualizer" not granted')
+        return initialNowPlaying
+      }
+    },
+    visualizer: {
+      async closeOptions() {
+        if (!caps.visualizer) throw new Error('permission "visualizer" not granted')
+        closeOptionsCalls++
+        return null
+      }
+    },
+    settings: {
+      get() { return savedSettings },
+      async set(obj) {
+        if (!caps.settings) throw new Error('permission "settings" not granted')
+        savedSettings = { ...obj }
+        savedSettingsHistory.push(savedSettings)
+        return null
+      }
+    },
+    theme: {
+      get() { return currentTheme },
+      vars() { return currentTheme.vars }
+    },
+    log(...args) { logs.push(args) }
+  }
+
+  const windowListeners = new Map()
   const context = createContext({
     document: { getElementById() { return root } },
-    window: { NoisemakerEmbedded: embedded, devicePixelRatio: dpr, addEventListener(name, fn) { listeners.set(`window:${name}`, fn) }, requestAnimationFrame(fn) { return globalThis.setTimeout(fn, 0) } }, veilamp, fetch,
+    window: {
+      NoisemakerEmbedded: embedded,
+      devicePixelRatio: dpr,
+      addEventListener(name, fn) {
+        if (!windowListeners.has(name)) windowListeners.set(name, [])
+        windowListeners.get(name).push(fn)
+      },
+      requestAnimationFrame(fn) { return globalThis.setTimeout(fn, 0) }
+    },
+    veilamp,
+    fetch,
     ResizeObserver: class { observe() {} },
     performance: { now: () => clockNow },
     Math: Object.assign(Object.create(Math), { random: () => random }),
-    console, TextEncoder,
-    setTimeout(fn, ms) { if (ms < 1000) return globalThis.setTimeout(fn, ms); const id = ++nextTimer; delayed.set(id, { fn, ms }); return id },
+    console,
+    TextEncoder,
+    setTimeout(fn, ms) {
+      if (ms < 1000) return globalThis.setTimeout(fn, ms)
+      const id = ++nextTimer
+      delayed.set(id, { fn, ms })
+      return id
+    },
     clearTimeout(id) { delayed.delete(id); globalThis.clearTimeout(id) }
   })
   const module = new SyntheticModule(Object.keys(engine), function () {
@@ -125,12 +275,47 @@ async function boot({ imageComposition = false, random = 0, width = 640, height 
     await new Promise(resolve => setTimeout(resolve, 5))
   }
   assert.ok(engine.renderer?.started, 'The plugin must complete startup.')
-  return { root, elements, listeners, events, engine, fetchCalls, timeline, standardApiReads,
+
+  function click(id) {
+    const fns = listeners.get(`${id}:click`) || []
+    assert.ok(fns.length > 0, `No click listener registered for #${id}.`)
+    return fns.map(fn => fn())
+  }
+  function dispatchWindow(name, event = {}) {
+    for (const fn of windowListeners.get(name) || []) fn(event)
+  }
+
+  return {
+    root,
+    elements,
+    listeners,
+    events,
+    subscribed,
+    engine,
+    fetchCalls,
+    timeline,
+    logs,
+    click,
+    dispatchWindow,
+    getFocusedId: () => focusedId,
+    getCloseOptionsCalls: () => closeOptionsCalls,
+    getSavedSettings: () => savedSettings,
+    savedSettingsHistory,
     setClock(value) { clockNow = value },
-    runDelayed() { for (const { fn } of delayed.values()) fn(); delayed.clear() } }
+    emitTheme(nextTheme) { currentTheme = nextTheme; events.get('theme')?.(nextTheme) },
+    runDelayed() { for (const { fn } of delayed.values()) fn(); delayed.clear() }
+  }
 }
 
-test('The randomizer loads a Noiseblaster program with live audio inputs', async () => {
+async function finishRandomization(app) {
+  const deadline = Date.now() + 1000
+  while (app.elements.get('randomize').disabled && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(app.elements.get('randomize').disabled, false)
+}
+
+test('The randomizer loads a curated program with live audio inputs', async () => {
   const app = await boot()
   assert.match(app.root.innerHTML, /<canvas/)
   assert.match(app.root.innerHTML, /<svg viewBox="0 0 24 24" aria-hidden="true"/)
@@ -138,6 +323,7 @@ test('The randomizer loads a Noiseblaster program with live audio inputs', async
   assert.match(app.engine.renderer.compiled.at(-1), /audio\(band: audioBand\./)
   assert.equal(app.elements.get('title').textContent, 'Noise')
   assert.equal(app.elements.get('credit').textContent, 'by Alex Ayars')
+  assert.equal(app.elements.get('tray').hidden, true)
 })
 
 test('Audio bounds stay within the normalized engine range', async () => {
@@ -157,26 +343,26 @@ test('Audio bounds stay within the normalized engine range', async () => {
 test('The bundled catalog makes no runtime network requests', async () => {
   const app = await boot()
   assert.deepEqual(app.fetchCalls, [])
-  await app.listeners.get('randomize:click')()
-  await new Promise(resolve => setTimeout(resolve, 30))
+  app.click('randomize')
+  await finishRandomization(app)
   assert.deepEqual(app.fetchCalls, [])
 })
 
 test('The randomizer shows the loading message immediately', async () => {
   const app = await boot()
-  app.listeners.get('randomize:click')()
+  app.click('randomize')
   assert.equal(app.elements.get('status').textContent, 'Randomizing...')
 })
 
 test('The UI handles input before the randomizer compiles another DSL program', async () => {
   const app = await boot()
   const previousCompiles = app.timeline.length
-  app.listeners.get('randomize:click')()
+  app.click('randomize')
   let statusDuringUiTask
   await new Promise(resolve => setTimeout(() => {
     statusDuringUiTask = app.elements.get('status').textContent
     app.timeline.push('ui-task')
-    app.listeners.get('tray-toggle:click')()
+    app.events.get('options')({ open: true })
     resolve()
   }, 0))
   const deadline = Date.now() + 1000
@@ -188,14 +374,24 @@ test('The UI handles input before the randomizer compiles another DSL program', 
   assert.deepEqual(app.timeline.slice(previousCompiles, previousCompiles + 2), ['ui-task', 'dsl-compile'])
 })
 
-test('Veilamp spectrum and waveform data set Noisemaker audio state', async () => {
-  const app = await boot()
+test('Veilamp spectrum, proportional FFT, and waveform data set Noisemaker audio state', async () => {
+  const app = await boot({ fftLength: 64 })
   assert.ok(app.events.has('viz'))
-  app.events.get('viz')({ bars: Array(32).fill(0), rawBars: Float32Array.from({ length: 32 }, (_, i) => i < 8 ? 1 : 0), left: 0.8, right: 0.2, wave: Float32Array.from([-1, 0, 1]) })
+  const rawBars = Float32Array.from({ length: 32 }, (_, i) => (i < 8 ? 1 : i === 31 ? 0.75 : 0))
+  app.events.get('viz')({
+    bars: Array(32).fill(0),
+    rawBars,
+    left: 0.8,
+    right: 0.2,
+    wave: [-1, Number.NaN, 1]
+  })
   const audio = app.engine.renderer.audioState
   assert.ok(audio.low > audio.mid)
   assert.ok(audio.vol > 0)
+  assert.equal(audio.fft[0], 1)
+  assert.equal(audio.fft[63], 0.75)
   assert.equal(audio.waveform[0], 0)
+  assert.equal(audio.waveform[64], 0.5)
   assert.equal(audio.waveform[127], 1)
 })
 
@@ -205,80 +401,239 @@ test('The randomizer skips programs with images', async () => {
   assert.doesNotMatch(app.engine.renderer.compiled.at(-1), /media\(/)
 })
 
-test('A new track selects another program. Pausing clears audio', async () => {
-  const app = await boot()
-  const playback = app.events.get('playback')
-  assert.ok(playback, 'The plugin must subscribe to playback with the player grant.')
-  playback({ remote: false, trackId: 1, playing: true })
+test('The plugin uses nowplaying without requesting player permission or playback events', async () => {
+  const app = await boot({
+    initialNowPlaying: { source: 'local', trackId: 1, title: 'First', artist: 'Band', album: 'Album', playing: true }
+  })
+  assert.equal(app.subscribed.includes('playback'), false)
+  assert.ok(app.events.has('viz'))
+  assert.ok(app.events.has('nowplaying'))
+  assert.ok(app.events.has('options'))
+  assert.ok(app.events.has('theme'))
   assert.equal(app.elements.get('title').textContent, 'Noise')
-  playback({ remote: false, trackId: 2, playing: true })
-  const deadline = Date.now() + 1000
-  while (app.elements.get('title').textContent !== 'Another' && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
+
+  const nowplaying = app.events.get('nowplaying')
+  nowplaying({ source: 'local', trackId: 1, title: 'First', artist: 'Band', album: 'Album', playing: true })
+  assert.equal(app.engine.renderer.compiled.length, 1)
+
+  nowplaying({ source: 'local', trackId: 2, title: 'Second', artist: 'Band', album: 'Album', playing: true })
+  await finishRandomization(app)
   assert.equal(app.elements.get('title').textContent, 'Another')
   assert.equal(app.elements.get('credit').textContent, 'by Jess Hewitt')
+
   app.events.get('viz')({ rawBars: Array(32).fill(1), wave: Array(96).fill(1), left: 1, right: 1 })
-  playback({ remote: false, trackId: 2, playing: false })
+  nowplaying({ source: 'local', trackId: 2, title: 'Second', artist: 'Band', album: 'Album', playing: false })
   assert.equal(app.engine.renderer.audioState.vol, 0)
   assert.equal(app.engine.renderer.audioState.waveform[0], 0.5)
   app.events.get('viz')({ rawBars: Array(32).fill(1), wave: Array(96).fill(1), left: 1, right: 1 })
   assert.equal(app.engine.renderer.audioState.vol, 0, 'Queued audio frames must stay silent during pause.')
-  playback({ remote: false, trackId: 2, playing: true })
+
+  nowplaying({ source: 'local', trackId: 2, title: 'Second', artist: 'Band', album: 'Album', playing: true })
   app.events.get('viz')({ rawBars: Array(32).fill(1), wave: Array(96).fill(1), left: 1, right: 1 })
   assert.equal(app.engine.renderer.audioState.vol, 1)
 })
 
-test('Denied playback access leaves audio routing available', async () => {
-  const app = await boot({ playerGranted: false })
-  assert.equal(app.events.has('playback'), false)
-  assert.ok(app.events.has('viz'))
-  app.events.get('viz')({ bars: Array(32).fill(0.5), left: 0.5, right: 0.5 })
-  assert.equal(app.engine.renderer.audioState.vol, 0.5)
+test('Radio and broadcast metadata changes randomize visuals without triggering on empty source', async () => {
+  const app = await boot()
+  const nowplaying = app.events.get('nowplaying')
+  nowplaying({ source: 'radio', trackId: null, title: 'Track A', artist: 'DJ One', album: '', playing: true })
+  assert.equal(app.engine.renderer.compiled.length, 1)
+
+  nowplaying({ source: 'none', trackId: null, title: '', artist: '', album: '', playing: false })
+  assert.equal(app.engine.renderer.compiled.length, 1)
+
+  nowplaying({ source: 'radio', trackId: null, title: 'Track B', artist: 'DJ One', album: '', playing: true })
+  await finishRandomization(app)
+  assert.equal(app.engine.renderer.compiled.length, 2)
 })
 
-test('Optional title and program code fade after a short delay', async () => {
+test('Veilamp options event opens and closes controls and internal dismiss calls closeOptions', async () => {
+  const app = await boot()
+  assert.equal(app.elements.get('tray').hidden, true)
+
+  app.events.get('options')({ open: true })
+  assert.equal(app.elements.get('tray').hidden, false)
+  assert.equal(app.getFocusedId(), 'randomize')
+  assert.equal(app.getCloseOptionsCalls(), 0)
+
+  app.events.get('options')({ open: false })
+  assert.equal(app.elements.get('tray').hidden, true)
+  assert.equal(app.getCloseOptionsCalls(), 0)
+
+  app.events.get('options')({ open: true })
+  app.click('tray-close')
+  assert.equal(app.elements.get('tray').hidden, true)
+  assert.equal(app.getCloseOptionsCalls(), 1)
+
+  app.events.get('options')({ open: true })
+  let prevented = false
+  app.dispatchWindow('keydown', { key: 'Escape', preventDefault() { prevented = true } })
+  assert.equal(prevented, true)
+  assert.equal(app.elements.get('tray').hidden, true)
+  assert.equal(app.getCloseOptionsCalls(), 2)
+
+  app.events.get('options')({ open: true })
+  app.dispatchWindow('pointerdown', { target: app.elements.get('randomize') })
+  assert.equal(app.elements.get('tray').hidden, false)
+  app.dispatchWindow('pointerdown', { target: app.elements.get('canvas') })
+  assert.equal(app.elements.get('tray').hidden, true)
+  assert.equal(app.getCloseOptionsCalls(), 3)
+})
+
+test('Keyboard shortcuts ignore modifier combinations', async () => {
+  const app = await boot()
+  const before = app.engine.renderer.compiled.length
+  app.dispatchWindow('keydown', { key: 'r', ctrlKey: true, repeat: false })
+  app.dispatchWindow('keydown', { key: 'r', metaKey: true, repeat: false })
+  app.dispatchWindow('keydown', { key: 't', altKey: true, repeat: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(app.engine.renderer.compiled.length, before)
+
+  app.dispatchWindow('keydown', { key: 'r', repeat: false })
+  await finishRandomization(app)
+  assert.equal(app.engine.renderer.compiled.length, before + 1)
+})
+
+test('Optional title and program code stay hidden by default and fade when enabled', async () => {
   const app = await boot()
   assert.equal(app.elements.get('program-code').textContent, 'generative')
+  assert.equal(app.elements.get('caption-toggle')['aria-pressed'], 'false')
   assert.equal(app.elements.get('caption').classList.contains('is-hidden'), true)
-  app.listeners.get('caption-toggle:click')()
+  app.click('caption-toggle')
+  assert.equal(app.elements.get('caption-toggle')['aria-pressed'], 'true')
   assert.equal(app.elements.get('caption').classList.contains('is-hidden'), false)
   app.runDelayed()
   assert.equal(app.elements.get('caption').classList.contains('is-hidden'), true)
-})
-
-test('The controls start closed. The tray button opens them', async () => {
-  const app = await boot()
-  assert.equal(app.elements.get('tray').hidden, true)
-  app.listeners.get('tray-toggle:click')()
-  assert.equal(app.elements.get('tray').hidden, false)
-  assert.equal(app.elements.get('tray-toggle')['aria-expanded'], 'true')
+  app.click('caption-toggle')
+  assert.equal(app.elements.get('caption-toggle')['aria-pressed'], 'false')
+  assert.equal(app.elements.get('caption').classList.contains('is-hidden'), true)
 })
 
 test('The divider cycles from /4 and sets loop duration', async () => {
   const app = await boot()
   assert.equal(app.elements.get('divider').textContent, '/4')
-  assert.equal(app.elements.get('tempo-value').textContent, '140 BPM /4')
+  assert.equal(app.elements.get('tempo-value').textContent, '140 BPM /4 · Auto')
   assert.equal(app.engine.renderer.loopDuration, (60 / 140) * 4 * 4)
-  app.listeners.get('divider:click')()
+  app.click('divider')
   assert.equal(app.elements.get('divider').textContent, '/8')
-  assert.equal(app.elements.get('tempo-value').textContent, '140 BPM /8')
+  assert.equal(app.elements.get('tempo-value').textContent, '140 BPM /8 · Auto')
   assert.equal(app.engine.renderer.loopDuration, (60 / 140) * 4 * 8)
   assert.match(app.elements.get('status').textContent, /140 BPM \/8/)
-  app.listeners.get('divider:click')()
+  app.click('divider')
   assert.equal(app.elements.get('divider').textContent, '/16')
-  app.listeners.get('divider:click')()
+  app.click('divider')
   assert.equal(app.elements.get('divider').textContent, '/1')
 })
 
-test('Tempo taps set the duration of one four-beat loop', async () => {
+test('Tempo taps set manual BPM and switch out of auto tempo', async () => {
   const app = await boot()
-  const tap = app.listeners.get('tap-tempo:click')
-  app.setClock(1000); tap()
-  app.setClock(1500); tap()
-  app.setClock(2000); tap()
+  app.setClock(1000); app.click('tap-tempo')
+  app.setClock(1500); app.click('tap-tempo')
+  app.setClock(2000); app.click('tap-tempo')
   assert.equal(app.engine.renderer.loopDuration, 8)
+  assert.equal(app.elements.get('auto-tempo')['aria-pressed'], 'false')
+  assert.equal(app.elements.get('tempo-value').textContent, '120 BPM /4')
   assert.match(app.elements.get('status').textContent, /120 BPM/)
+})
+
+test('Veilamp beat frames drive auto tempo with hysteresis and track-change holdoff', async () => {
+  const app = await boot()
+  const viz = app.events.get('viz')
+  const frame = (bpm, confidence) => ({
+    rawBars: Array(32).fill(0.5),
+    left: 0.5,
+    right: 0.5,
+    beat: { bpm, confidence, phase: 0, count: 1, nextBeatMs: 250, periodMs: 60000 / bpm }
+  })
+
+  // Low confidence does not change tempo.
+  for (let i = 0; i < 8; i++) {
+    app.setClock(i * 40)
+    viz(frame(120, 0.2))
+  }
+  assert.equal(app.engine.renderer.loopDuration, (60 / 140) * 4 * 4)
+
+  // High confidence locks tempo once settled.
+  for (let i = 0; i < 6; i++) {
+    app.setClock(1000 + i * 40)
+    viz(frame(120, 0.85))
+  }
+  assert.equal(app.engine.renderer.loopDuration, 8)
+  assert.equal(app.elements.get('tempo-value').textContent, '120 BPM /4 · Auto')
+  const callsAfterLock = app.engine.renderer.loopDurationCalls
+
+  // Small jitter does not repeatedly reset loop start time.
+  for (let i = 0; i < 10; i++) {
+    app.setClock(6000 + i * 40)
+    viz(frame(120.4, 0.9))
+  }
+  assert.equal(app.engine.renderer.loopDurationCalls, callsAfterLock)
+
+  // Track change applies a 4 s holdoff before accepting new beat readings.
+  app.events.get('nowplaying')({ source: 'local', trackId: 1, playing: true })
+  app.setClock(10000)
+  app.events.get('nowplaying')({ source: 'local', trackId: 2, playing: true })
+  await finishRandomization(app)
+  for (let i = 0; i < 8; i++) {
+    app.setClock(11000 + i * 40)
+    viz(frame(96, 0.95))
+  }
+  assert.equal(app.engine.renderer.loopDuration, 8, 'Beat tracker must wait out track-change holdoff.')
+
+  for (let i = 0; i < 8; i++) {
+    app.setClock(14500 + i * 40)
+    viz(frame(96, 0.95))
+  }
+  assert.equal(app.engine.renderer.loopDuration, (60 / 96) * 4 * 4)
+
+  // Manual TAP disables auto tempo; AUTO button re-enables it.
+  app.setClock(20000); app.click('tap-tempo')
+  app.setClock(20600); app.click('tap-tempo')
+  assert.equal(app.engine.renderer.loopDuration, (60 / 100) * 4 * 4)
+  for (let i = 0; i < 8; i++) {
+    app.setClock(25000 + i * 40)
+    viz(frame(128, 0.95))
+  }
+  assert.equal(app.engine.renderer.loopDuration, (60 / 100) * 4 * 4)
+  app.setClock(25500)
+  app.click('auto-tempo')
+  assert.equal(app.elements.get('auto-tempo')['aria-pressed'], 'true')
+  assert.equal(app.engine.renderer.loopDuration, (60 / 128) * 4 * 4)
+})
+
+test('Settings persist preferences across mounts and degrade cleanly when denied', async () => {
+  const first = await boot({
+    initialSettings: { tempoMode: 'manual', tempoBpm: 128, tempoDivider: 8, showCaptions: true }
+  })
+  assert.equal(first.elements.get('divider').textContent, '/8')
+  assert.equal(first.elements.get('tempo-value').textContent, '128 BPM /8')
+  assert.equal(first.elements.get('auto-tempo')['aria-pressed'], 'false')
+  assert.equal(first.elements.get('caption-toggle')['aria-pressed'], 'true')
+  assert.equal(first.elements.get('settings-note').hidden, true)
+
+  first.click('divider')
+  assert.equal(first.getSavedSettings().tempoDivider, 16)
+  assert.equal(first.getSavedSettings().tempoBpm, 128)
+  assert.equal(first.getSavedSettings().tempoMode, 'manual')
+  assert.equal(first.getSavedSettings().showCaptions, true)
+
+  const denied = await boot({ settingsGranted: false })
+  assert.equal(denied.elements.get('settings-note').hidden, false)
+  denied.click('divider')
+  assert.equal(denied.elements.get('divider').textContent, '/8')
+  assert.equal(denied.savedSettingsHistory.length, 0)
+})
+
+test('Veilamp theme variables style the visualizer controls', async () => {
+  const app = await boot({
+    initialTheme: { name: 'Aurora', variant: '', vars: { '--cyan': '#5fe0ff', '--text': '#ffffff' } }
+  })
+  assert.equal(app.elements.get('stage').style.getPropertyValue('--nm-accent'), '#5fe0ff')
+  assert.equal(app.elements.get('stage').style.getPropertyValue('--nm-text'), '#ffffff')
+
+  app.emitTheme({ name: 'Amber', variant: 'Warm', vars: { '--cyan': '#ffb000', '--text-dim': '#ccbbaa' } })
+  assert.equal(app.elements.get('stage').style.getPropertyValue('--nm-accent'), '#ffb000')
+  assert.equal(app.elements.get('stage').style.getPropertyValue('--nm-text-dim'), '#ccbbaa')
 })
 
 test('The canvas uses half pixel density in large windows', async () => {
@@ -288,37 +643,6 @@ test('The canvas uses half pixel density in large windows', async () => {
   assert.equal(large.elements.get('canvas').width, 600)
   assert.equal(large.elements.get('canvas').height, 400)
 })
-
-
-test('The plugin uses the standard Veilamp API without checking extension methods', async () => {
-  const app = await boot()
-  assert.deepEqual(app.standardApiReads, [])
-  assert.ok(app.events.has('viz'))
-  assert.ok(app.events.has('playback'))
-})
-
-test('Remote playback retains local tempo controls and audio response', async () => {
-  const app = await boot()
-  app.events.get('playback')({ remote: true, trackId: 1, playing: true })
-  for (const id of ['randomize', 'tap-tempo', 'divider']) assert.equal(app.elements.get(id).disabled, false)
-  app.listeners.get('divider:click')()
-  const tap = app.listeners.get('tap-tempo:click')
-  app.setClock(1000); tap()
-  app.setClock(1500); tap()
-  assert.equal(app.elements.get('tempo-value').textContent, '120 BPM /8')
-  assert.equal(app.engine.renderer.loopDuration, 16)
-  app.events.get('viz')({ rawBars: Array(32).fill(1), left: 1, right: 1 })
-  assert.equal(app.engine.renderer.audioState.vol, 1)
-  const previous = app.engine.renderer.compiled.length
-  app.listeners.get('randomize:click')()
-  const deadline = Date.now() + 1000
-  while (app.engine.renderer.compiled.length === previous && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  assert.equal(app.engine.renderer.compiled.length, previous + 1)
-  assert.equal(app.elements.get('tempo-value').textContent, '120 BPM /8')
-})
-
 
 test('Every lens step disables square aspect while preserving other Boolean settings', async () => {
   const app = await boot({ lensAspects: [true, null, false], width: 1800, height: 180 })
@@ -333,23 +657,20 @@ test('Every lens step disables square aspect while preserving other Boolean sett
   }
   check(app.engine.renderer.compiled.at(-1))
   const previous = app.engine.renderer.compiled.length
-  app.listeners.get('randomize:click')()
-  const deadline = Date.now() + 1000
-  while (app.engine.renderer.compiled.length === previous && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
+  app.click('randomize')
+  await finishRandomization(app)
   assert.equal(app.engine.renderer.compiled.length, previous + 1)
   check(app.engine.renderer.compiled.at(-1))
 })
 
-
-async function finishRandomization(app) {
-  const deadline = Date.now() + 1000
-  while (app.elements.get('randomize').disabled && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  assert.equal(app.elements.get('randomize').disabled, false)
-}
+test('A single-program catalog can randomize again without failing', async () => {
+  const app = await boot({ programs: [{ code: 'solo', title: 'Solo', author: 'Alex Ayars' }] })
+  assert.equal(app.elements.get('program-code').textContent, 'solo')
+  app.click('randomize')
+  await finishRandomization(app)
+  assert.equal(app.engine.renderer.compiled.length, 2)
+  assert.equal(app.elements.get('status').textContent, '')
+})
 
 const recoveryPrograms = {
   generative: 'search synth, filter, render\nnoise(scale: 10).lens(aspectLens: false).write(o0)\nrender(o0)',
@@ -357,11 +678,14 @@ const recoveryPrograms = {
 }
 
 test('A failed candidate compile restores the accepted visual before rendering resumes', async () => {
-  const app = await boot({ programDsl: recoveryPrograms, compileHook(dsl) {
-    if (dsl.includes('.spiral(')) throw new Error('Shader compilation failed.')
-  } })
+  const app = await boot({
+    programDsl: recoveryPrograms,
+    compileHook(dsl) {
+      if (dsl.includes('.spiral(')) throw new Error('Shader compilation failed.')
+    }
+  })
   const accepted = app.engine.renderer.activeDsl
-  app.listeners.get('randomize:click')()
+  app.click('randomize')
   await finishRandomization(app)
   assert.equal(app.engine.renderer.activeDsl, accepted)
   assert.equal(app.engine.renderer.started, true)
@@ -375,7 +699,7 @@ test('A failed candidate compile restores the accepted visual before rendering r
 test('Incompatible candidates leave the accepted visual running without a recovery compile', async () => {
   const app = await boot({ programDsl: { second: '' } })
   const accepted = app.engine.renderer.activeDsl
-  app.listeners.get('randomize:click')()
+  app.click('randomize')
   await finishRandomization(app)
   assert.equal(app.engine.renderer.activeDsl, accepted)
   assert.equal(app.engine.renderer.started, true)
@@ -384,22 +708,21 @@ test('Incompatible candidates leave the accepted visual running without a recove
 
 test('A failed recovery keeps rendering stopped and releases the randomizer', async () => {
   let calls = 0
-  const app = await boot({ programDsl: recoveryPrograms, compileHook() {
-    if (++calls > 1) throw new Error('The renderer is unavailable.')
-  } })
-  app.listeners.get('randomize:click')()
+  const app = await boot({
+    programDsl: recoveryPrograms,
+    compileHook() {
+      if (++calls > 1) throw new Error('The renderer is unavailable.')
+    }
+  })
+  app.click('randomize')
   await finishRandomization(app)
   assert.equal(app.engine.renderer.started, false)
   assert.equal(app.elements.get('status').textContent, 'Noisemaker could not restore the previous program.')
   assert.equal(app.elements.get('program-code').textContent, 'generative')
 })
 
-test('Composition captions are disabled by default and can be turned off', async () => {
-  const app = await boot()
-  assert.equal(app.elements.get('caption-toggle')['aria-pressed'], 'false')
-  assert.equal(app.elements.get('caption').classList.contains('is-hidden'), true)
-  app.listeners.get('caption-toggle:click')()
-  assert.equal(app.elements.get('caption-toggle')['aria-pressed'], 'true')
-  app.listeners.get('caption-toggle:click')()
-  assert.equal(app.elements.get('caption').classList.contains('is-hidden'), true)
+test('Denied visualizer permission reports a status message without subscribing to viz', async () => {
+  const app = await boot({ visualizerGranted: false })
+  assert.equal(app.events.has('viz'), false)
+  assert.equal(app.elements.get('status').textContent, 'Grant the visualizer permission in Veilamp to receive audio.')
 })

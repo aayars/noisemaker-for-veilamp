@@ -1,15 +1,15 @@
 {
   "name": "Noisemaker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Noise Factor LLC",
   "description": "Noisemaker shows generative visuals that respond to audio.",
   "entry": "index.js",
   "permissions": [
     "visualizer",
-    "player",
-    "panel"
+    "settings"
   ],
-  "panel": {
-    "title": "Noisemaker"
+  "visualizer": {
+    "name": "Noisemaker",
+    "options": "Controls"
   }
 }

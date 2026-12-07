@@ -1,6 +1,6 @@
 {
   "name": "noisemaker-for-veilamp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Generative audio visuals for Veilamp with Noisemaker.",
@@ -16,7 +16,7 @@
   },
   "scripts": {
     "test": "node --experimental-vm-modules --test test/*.test.mjs",
-    "check": "node --check plugin/index.js && node --check test/veilamp.test.mjs && node --check scripts/build.mjs",
+    "check": "node --check plugin/index.js && node --check scripts/build.mjs && node --check test/veilamp.test.mjs && node --check test/build.test.mjs && node --check test/offline-render.mjs",
     "build": "node scripts/build.mjs",
     "test:render": "node test/offline-render.mjs"
   },
